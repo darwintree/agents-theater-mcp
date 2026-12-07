@@ -1,0 +1,8 @@
+node_modules/
+.pnpm-store/
+dist/
+dist-test/
+.theater/
+.agents/plugins/agents-theater-cast-*
+*.log
+.DS_Store

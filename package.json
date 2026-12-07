@@ -1,0 +1,33 @@
+{
+  "name": "agents-theater-mcp",
+  "version": "0.1.0",
+  "description": "Cross-harness Meta-Agent Director & Sub-agent Characters Theater over Streamable HTTP MCP and Lifecycle Hooks.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agents-theater-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./core": "./dist/core/engine.js",
+    "./server": "./dist/server.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist dist-test",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "check": "pnpm run build && pnpm run test",
+    "serve": "node dist/cli.js serve"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}

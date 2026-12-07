@@ -1,0 +1,11 @@
+{
+  "name": "agents-theater",
+  "displayName": "Agents Theater",
+  "version": "0.1.0",
+  "description": "Meta-Agent Director and isolated Sub-agent Characters theater over Streamable HTTP MCP and Antigravity lifecycle hooks.",
+  "suggestedPrompts": [
+    "开一场深夜雨中老酒馆三角色戏：情报员 alice、接头人 bob、角落假寐暗哨 carol，围绕一只上锁铁盒展开",
+    "用 inspect 查看当前所有角色的记忆与视野，然后引入一个新 NPC 打破僵局",
+    "查看当前剧场全局状态并继续推进下一拍"
+  ]
+}

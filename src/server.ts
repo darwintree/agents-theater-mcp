@@ -1,0 +1,119 @@
+import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { TheaterRegistry } from './core/engine.js'
+import { AntigravityHookAdapter, type AntigravityHookInput } from './hooks/antigravity.js'
+import { createTheaterMcpServer, type McpRole } from './mcp/tools.js'
+
+export interface TheaterServerOptions {
+  readonly dataDir: string
+  readonly host?: string
+  readonly port?: number
+}
+
+export interface TheaterServerHandle {
+  readonly server: Server
+  readonly registry: TheaterRegistry
+  readonly hookAdapter: AntigravityHookAdapter
+  start(): Promise<{ readonly host: string; readonly port: number }>
+  stop(): Promise<void>
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (raw === '') return {}
+  return JSON.parse(raw)
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  res.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(body))
+}
+
+function parseRole(raw: string | null): McpRole {
+  if (raw === 'director' || raw === 'character') return raw
+  return 'all'
+}
+
+export function createTheaterServer(options: TheaterServerOptions): TheaterServerHandle {
+  const host = options.host ?? '127.0.0.1'
+  const port = options.port ?? 38471
+  const registry = new TheaterRegistry(options.dataDir)
+  const hookAdapter = new AntigravityHookAdapter()
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', `http://${host}:${port}`)
+      const theaterId = url.searchParams.get('theater') ?? 'default'
+
+      if (url.pathname === '/health' && req.method === 'GET') {
+        const addr = server.address() as AddressInfo | null
+        sendJson(res, 200, { ok: true, host, port: addr?.port ?? port, dataDir: options.dataDir })
+        return
+      }
+
+      if (url.pathname === '/hook' && req.method === 'POST') {
+        const payload = (await readJsonBody(req)) as AntigravityHookInput
+        const engine = registry.get(theaterId)
+        const out = hookAdapter.handle(engine, payload)
+        sendJson(res, 200, out)
+        return
+      }
+
+      if (url.pathname === '/mcp') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, {
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Method not allowed.' },
+            id: null,
+          })
+          return
+        }
+        const role = parseRole(url.searchParams.get('role'))
+        const engine = registry.get(theaterId)
+        const mcpServer = createTheaterMcpServer(engine, role)
+        const transport = new StreamableHTTPServerTransport({
+          enableJsonResponse: true,
+        })
+        res.on('close', () => {
+          void transport.close()
+          void mcpServer.close()
+        })
+        await mcpServer.connect(transport)
+        await transport.handleRequest(req, res)
+        return
+      }
+
+      sendJson(res, 404, { error: 'Not found' })
+    } catch (err) {
+      if (!res.headersSent) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) })
+      }
+    }
+  })
+
+  return {
+    server,
+    registry,
+    hookAdapter,
+    start(): Promise<{ readonly host: string; readonly port: number }> {
+      return new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(port, host, () => {
+          server.off('error', reject)
+          const addr = server.address() as AddressInfo
+          resolve({ host: addr.address, port: addr.port })
+        })
+      })
+    },
+    stop(): Promise<void> {
+      return new Promise((resolve, reject) => {
+        server.close(err => (err ? reject(err) : resolve()))
+      })
+    },
+  }
+}
