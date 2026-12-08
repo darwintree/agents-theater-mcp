@@ -6,7 +6,6 @@
  */
 const host = process.env.THEATER_MCP_HOST ?? '127.0.0.1'
 const port = Number(process.env.THEATER_MCP_PORT ?? 38471)
-const theaterId = process.env.THEATER_ID ?? 'default'
 
 let raw = ''
 for await (const chunk of process.stdin) {
@@ -14,7 +13,7 @@ for await (const chunk of process.stdin) {
 }
 
 try {
-  const res = await fetch(`http://${host}:${port}/hook?theater=${encodeURIComponent(theaterId)}`, {
+  const res = await fetch(`http://${host}:${port}/hook`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: raw.trim() === '' ? '{}' : raw,

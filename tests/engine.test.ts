@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { TheaterEngine } from '../src/core/engine.js'
+import { TheaterEngine, TheaterRegistry } from '../src/core/engine.js'
 import { JsonlEventStore, MemoryEventStore } from '../src/core/event-store.js'
 
 describe('TheaterEngine', () => {
@@ -88,9 +88,15 @@ describe('TheaterEngine', () => {
       engine1.bindDirector('conv-director')
       engine1.queueSpawn({ actor: 'alice', persona: 'Agent Alice', allowedTools: ['think', 'speak'] })
       engine1.claimPendingSpawn('conv-alice')
+      engine1.queueSpawn({ actor: 'bob', persona: 'Agent Bob' })
+      engine1.claimPendingSpawn('conv-bob')
       engine1.recordToolByConvId('conv-alice', 'speak', { content: 'Hello from before restart' })
       engine1.flushTurnByConvId('conv-alice')
       engine1.forward('alice:t1:1', ['bob'])
+
+      // Forwarding/delivering to an unregistered actor must fail loudly
+      assert.throws(() => engine1.deliver(['ghost'], 'Hi'), /Unknown recipient character/)
+      assert.throws(() => engine1.forward('alice:t1:1', ['ghost']), /Unknown recipient character/)
 
       // Cold restart: new store + engine reading only events.jsonl
       const store2 = new JsonlEventStore(tmpDir, 'rainy_tavern')
@@ -105,6 +111,49 @@ describe('TheaterEngine', () => {
       const pushed = engine2.drainDirectorPush()
       assert.ok(pushed?.includes('(alice:t1:1) speak'))
       assert.equal(engine2.drainDirectorPush(), null)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces server-wide single-slot pendingSpawn across performances and auto-expires abandoned slots', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theater-mcp-registry-'))
+    try {
+      let clock = 1_700_000_000_000
+      const registry = new TheaterRegistry(tmpDir, {
+        pendingSpawnTtlMs: 120_000,
+        now: () => clock,
+      })
+
+      const perfA = registry.createTheater({ title: 'Harbor Fog' })
+      const perfB = registry.createTheater({ title: 'Night Train' })
+      assert.notEqual(perfA.theaterId, perfB.theaterId)
+      assert.equal(perfA.getTitle(), 'Harbor Fog')
+      assert.equal(perfB.getTitle(), 'Night Train')
+      assert.equal(registry.getActiveTheaterId(), perfB.theaterId)
+
+      // Resolving unknown explicit theaterId fails loudly without creating phantom theaters
+      assert.throws(() => registry.resolveForDirector('nonexistent_id'), /not found/)
+      assert.equal(registry.has('nonexistent_id'), false)
+
+      // Queueing in perfA locks the server-wide slot against perfB
+      registry.queueSpawn(perfA.theaterId, { actor: 'alice', persona: 'Harbor witness' })
+      assert.throws(
+        () => registry.queueSpawn(perfB.theaterId, { actor: 'bob', persona: 'Conductor' }),
+        new RegExp(`theater "${perfA.theaterId}" still has unclaimed pendingSpawn "alice"`),
+      )
+
+      // Advancing past TTL auto-cancels the abandoned slot in perfA and unblocks perfB
+      clock += 120_000
+      registry.queueSpawn(perfB.theaterId, { actor: 'bob', persona: 'Conductor' })
+      assert.equal(perfA.getPendingSpawn(), null)
+      assert.ok(perfA.getEvents().some(e => e.type === 'spawn_cancelled' && e.actor === 'alice' && e.reason === 'expired'))
+      assert.equal(perfA.getActorSpec('alice'), undefined)
+
+      // Claiming bob in perfB frees the global slot so perfA can retry alice cleanly
+      assert.equal(perfB.claimPendingSpawn('conv-bob')?.actor, 'bob')
+      registry.queueSpawn(perfA.theaterId, { actor: 'alice', persona: 'Harbor witness v2' })
+      assert.equal(perfA.claimPendingSpawn('conv-alice')?.actor, 'alice')
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

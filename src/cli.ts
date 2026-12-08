@@ -47,7 +47,7 @@ const handle = createTheaterServer({
 const bound = await handle.start()
 console.log(
   `agents-theater-mcp listening on http://${bound.host}:${bound.port}`
-  + ` (director: /mcp?role=director, character: /mcp?role=character, hook: /hook, dataDir: ${parsed.dataDir})`,
+  + ` (monitor: http://${bound.host}:${bound.port}/, director: /mcp?role=director, character: /mcp?role=character, hook: /hook, dataDir: ${parsed.dataDir})`,
 )
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

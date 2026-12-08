@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { TheaterEngine } from '../src/core/engine.js'
+import { TheaterEngine, TheaterRegistry } from '../src/core/engine.js'
 import { MemoryEventStore } from '../src/core/event-store.js'
 import { AntigravityHookAdapter } from '../src/hooks/antigravity.js'
 
@@ -59,7 +59,7 @@ describe('AntigravityHookAdapter', () => {
       error: 'permission timed out',
       toolCall: { name: 'mcp_theater-char_speak', args: { content: 'Should be ignored' } },
     })
-    assert.equal(engine.getStateSnapshot().refs.length, 0)
+    assert.equal(engine.getStateSnapshot().entryCount, 0)
     assert.deepEqual(
       hooks.handle(engine, { hookEventName: 'PostInvocation', conversationId: 'conv-alice', invocationNum: 0 }),
       {},
@@ -127,6 +127,7 @@ describe('AntigravityHookAdapter', () => {
       toolCall: { name: 'mcp_theater-char_speak', args: { content: 'Not allowed' } },
     })
     assert.equal(denySpeak.decision, 'deny')
+    assert.ok(engine.getRuntimeSnapshot().recentEvents.some(e => e.type === 'tool_denied' && e.tool === 'speak'))
 
     // Plain-text derailment on Stop(NO_TOOL_CALL)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theater-mcp-stop-'))
@@ -173,5 +174,119 @@ describe('AntigravityHookAdapter', () => {
       injectSteps: [{ userMessage: '傍晚的港口咖啡馆，窗外飘着细雨。' }],
     })
     assert.match(engine.inspect('detective'), /\(内置于预置角色 Agent\)/)
+  })
+
+  it('routes hooks across concurrent performances by conversationId and ignores unrelated sessions', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theater-mcp-multi-hook-'))
+    try {
+      const registry = new TheaterRegistry(tmpDir)
+      const hooks = new AntigravityHookAdapter()
+
+      const p1 = registry.createTheater({ title: 'Story One' })
+      hooks.handleWithRegistry(registry, {
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-dir-1',
+        error: '',
+        toolCall: { name: 'mcp_theater-director_theater_new', args: { title: 'Story One' } },
+      })
+
+      const p2 = registry.createTheater({ title: 'Story Two' })
+      hooks.handleWithRegistry(registry, {
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-dir-2',
+        error: '',
+        toolCall: { name: 'mcp_theater-director_theater_new', args: { title: 'Story Two' } },
+      })
+
+      // theater_list must NOT rebind conv-dir-1 away from p1
+      hooks.handleWithRegistry(registry, {
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-dir-1',
+        error: '',
+        toolCall: { name: 'mcp_theater-director_theater_list', args: {} },
+      })
+      assert.equal(registry.getTheaterIdByDirectorConvId('conv-dir-1'), p1.theaterId)
+      assert.equal(registry.getTheaterIdByDirectorConvId('conv-dir-2'), p2.theaterId)
+
+      // Unrelated session hooks with no pendingSpawn return {} without mutating any theater
+      assert.deepEqual(
+        hooks.handleWithRegistry(registry, { hookEventName: 'SessionStart', conversationId: 'conv-unrelated' }),
+        {},
+      )
+      assert.deepEqual(
+        hooks.handleWithRegistry(registry, {
+          hookEventName: 'PreInvocation',
+          conversationId: 'conv-unrelated',
+          invocationNum: 0,
+        }),
+        {},
+      )
+
+      // Spawn same actor ID "alice" in both performances serially via global single slot
+      registry.queueSpawn(p1.theaterId, { actor: 'alice', persona: 'Alice in Story One' })
+      const start1 = hooks.handleWithRegistry(registry, {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-alice-1',
+      })
+      assert.match(JSON.stringify(start1), /Alice in Story One/)
+
+      registry.queueSpawn(p2.theaterId, { actor: 'alice', persona: 'Alice in Story Two' })
+      const start2 = hooks.handleWithRegistry(registry, {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-alice-2',
+      })
+      assert.match(JSON.stringify(start2), /Alice in Story Two/)
+
+      // Both characters act concurrently without any ?theater= query parameter
+      hooks.handleWithRegistry(registry, {
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-alice-1',
+        error: '',
+        toolCall: { name: 'mcp_theater-char_speak', args: { content: 'Line from story one' } },
+      })
+      hooks.handleWithRegistry(registry, {
+        hookEventName: 'PostToolUse',
+        conversationId: 'conv-alice-2',
+        error: '',
+        toolCall: { name: 'mcp_theater-char_speak', args: { content: 'Line from story two' } },
+      })
+      assert.deepEqual(
+        hooks.handleWithRegistry(registry, {
+          hookEventName: 'PostInvocation',
+          conversationId: 'conv-alice-1',
+          invocationNum: 0,
+        }),
+        { terminationBehavior: 'terminate' },
+      )
+      assert.deepEqual(
+        hooks.handleWithRegistry(registry, {
+          hookEventName: 'PostInvocation',
+          conversationId: 'conv-alice-2',
+          invocationNum: 0,
+        }),
+        { terminationBehavior: 'terminate' },
+      )
+
+      // Cold restart registry on same dataDir -> routing index reconstructs from events.jsonl
+      const restarted = new TheaterRegistry(tmpDir)
+      const restartedHooks = new AntigravityHookAdapter()
+      const push1 = restartedHooks.handleWithRegistry(restarted, {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-dir-1',
+        invocationNum: 0,
+      })
+      const push2 = restartedHooks.handleWithRegistry(restarted, {
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-dir-2',
+        invocationNum: 0,
+      })
+      assert.match(JSON.stringify(push1), /Line from story one/)
+      assert.doesNotMatch(JSON.stringify(push1), /Line from story two/)
+      assert.match(JSON.stringify(push2), /Line from story two/)
+      assert.doesNotMatch(JSON.stringify(push2), /Line from story one/)
+      assert.notEqual(p1.theaterId, p2.theaterId)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

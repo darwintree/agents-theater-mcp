@@ -1,3 +1,6 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { JsonlEventStore, type EventStore } from './event-store.js'
 import {
   CHARACTER_TOOL_NAMES,
@@ -5,18 +8,37 @@ import {
   IDENTIFIER_PATTERN,
   isCharacterToolName,
   parseDeliveryKind,
+  type ActorRuntimeStatus,
   type ActorSpec,
   type ActorTurnRecord,
   type CharacterToolName,
   type DeliveryKind,
   type OutputEntry,
   type PendingSpawn,
+  type RuntimeEvent,
   type TheaterEvent,
+  type TheaterRuntimeSnapshot,
   type TheaterStateSnapshot,
+  type TheaterSummary,
 } from './types.js'
 
-function nowIso(): string {
-  return new Date().toISOString()
+function nowIso(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString()
+}
+
+export const DEFAULT_PENDING_SPAWN_TTL_MS = 120_000
+
+export interface TheaterEngineOptions {
+  readonly pendingSpawnTtlMs?: number
+  readonly now?: () => number
+}
+
+function generateTheaterId(nowMs: number): string {
+  const d = new Date(nowMs)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}_${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
+  const suffix = crypto.randomBytes(2).toString('hex')
+  return `perf_${stamp}_${suffix}`
 }
 
 function validateIdentifier(label: string, value: string): string {
@@ -129,7 +151,9 @@ interface MutableTurnRecord {
  * All durable state is reconstructed deterministically by folding the EventStore.
  */
 export class TheaterEngine {
+  private title: string | null = null
   private directorConvId: string | null = null
+  private directorBoundAt: string | null = null
   private pendingSpawn: PendingSpawn | null = null
   private readonly specs = new Map<string, ActorSpec>()
   private readonly actorByConvId = new Map<string, string>()
@@ -140,20 +164,81 @@ export class TheaterEngine {
   private readonly entriesByRef = new Map<string, OutputEntry>()
   private readonly inboxByActor = new Map<string, string[]>()
   private readonly directorPendingPush: string[] = []
+  private readonly events: TheaterEvent[] = []
+  private readonly eventListeners = new Set<(event: TheaterEvent) => void>()
+  private readonly actorRuntimeStatuses = new Map<string, ActorRuntimeStatus>()
+  private readonly recentRuntimeEvents: RuntimeEvent[] = []
+  private readonly runtimeListeners = new Set<(event: RuntimeEvent) => void>()
+  private readonly pendingSpawnTtlMs: number
+  private readonly now: () => number
 
   constructor(
     readonly theaterId: string,
     private readonly store: EventStore,
+    options: TheaterEngineOptions = {},
   ) {
     validateIdentifier('theaterId', theaterId)
+    this.pendingSpawnTtlMs = options.pendingSpawnTtlMs ?? DEFAULT_PENDING_SPAWN_TTL_MS
+    this.now = options.now ?? (() => Date.now())
     for (const event of store.load()) {
+      this.events.push(event)
       this.apply(event)
     }
   }
 
   private emit(event: TheaterEvent): void {
     this.store.append(event)
+    this.events.push(event)
     this.apply(event)
+    for (const listener of this.eventListeners) {
+      listener(event)
+    }
+  }
+
+  getEvents(): readonly TheaterEvent[] {
+    return [...this.events]
+  }
+
+  getLastUpdatedAt(): string | null {
+    return this.events.at(-1)?.ts ?? null
+  }
+
+  subscribe(listener: (event: TheaterEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  recordRuntimeEvent(event: RuntimeEvent): void {
+    if (event.type === 'actor_status') {
+      this.actorRuntimeStatuses.set(event.actor, event.status)
+    }
+    this.recentRuntimeEvents.push(event)
+    if (this.recentRuntimeEvents.length > 100) {
+      this.recentRuntimeEvents.splice(0, this.recentRuntimeEvents.length - 100)
+    }
+    for (const listener of this.runtimeListeners) {
+      listener(event)
+    }
+  }
+
+  getRuntimeSnapshot(): TheaterRuntimeSnapshot {
+    const actorStatuses: Record<string, ActorRuntimeStatus> = {}
+    for (const [actor, status] of this.actorRuntimeStatuses.entries()) {
+      actorStatuses[actor] = status
+    }
+    return {
+      actorStatuses,
+      recentEvents: [...this.recentRuntimeEvents],
+    }
+  }
+
+  subscribeRuntime(listener: (event: RuntimeEvent) => void): () => void {
+    this.runtimeListeners.add(listener)
+    return () => {
+      this.runtimeListeners.delete(listener)
+    }
   }
 
   private ensureTurnRecord(actor: string, turn: number): MutableTurnRecord {
@@ -172,8 +257,15 @@ export class TheaterEngine {
 
   private apply(event: TheaterEvent): void {
     switch (event.type) {
+      case 'theater_created': {
+        if (typeof event.title === 'string' && event.title.trim() !== '') {
+          this.title = event.title.trim()
+        }
+        return
+      }
       case 'director_bound': {
         this.directorConvId = event.conversationId
+        this.directorBoundAt = event.ts
         return
       }
       case 'spawn_queued': {
@@ -181,6 +273,7 @@ export class TheaterEngine {
           actor: event.actor,
           persona: event.persona,
           allowedTools: [...event.allowedTools],
+          queuedAt: event.ts,
         }
         this.specs.set(event.actor, {
           id: event.actor,
@@ -189,6 +282,16 @@ export class TheaterEngine {
         })
         if (!this.nextTurnByActor.has(event.actor)) {
           this.nextTurnByActor.set(event.actor, 1)
+        }
+        return
+      }
+      case 'spawn_cancelled': {
+        if (this.pendingSpawn?.actor === event.actor) {
+          this.pendingSpawn = null
+        }
+        if (!this.convIdByActor.has(event.actor)) {
+          this.specs.delete(event.actor)
+          this.nextTurnByActor.delete(event.actor)
         }
         return
       }
@@ -281,8 +384,62 @@ export class TheaterEngine {
     }
   }
 
+  getTitle(): string | null {
+    return this.title
+  }
+
   getDirectorConvId(): string | null {
     return this.directorConvId
+  }
+
+  getDirectorBoundAt(): string | null {
+    return this.directorBoundAt
+  }
+
+  getPendingSpawn(): PendingSpawn | null {
+    return this.pendingSpawn
+  }
+
+  getActorCount(): number {
+    return this.specs.size
+  }
+
+  getBoundActorConvIds(): readonly string[] {
+    return [...this.actorByConvId.keys()]
+  }
+
+  markCreated(title?: string): void {
+    const cleanTitle = title?.trim()
+    this.emit({
+      ts: nowIso(this.now()),
+      type: 'theater_created',
+      ...(cleanTitle ? { title: cleanTitle } : {}),
+    })
+  }
+
+  private isPendingSpawnExpired(pending: PendingSpawn): boolean {
+    if (this.pendingSpawnTtlMs <= 0) return false
+    const queuedMs = Date.parse(pending.queuedAt)
+    if (!Number.isFinite(queuedMs)) return false
+    return this.now() - queuedMs >= this.pendingSpawnTtlMs
+  }
+
+  cancelPendingSpawn(reason: string): PendingSpawn | null {
+    if (this.pendingSpawn === null) return null
+    const cancelled = this.pendingSpawn
+    this.emit({
+      ts: nowIso(this.now()),
+      type: 'spawn_cancelled',
+      actor: cancelled.actor,
+      reason,
+    })
+    return cancelled
+  }
+
+  expirePendingSpawnIfStale(): PendingSpawn | null {
+    if (this.pendingSpawn === null) return null
+    if (!this.isPendingSpawnExpired(this.pendingSpawn)) return null
+    return this.cancelPendingSpawn('expired')
   }
 
   isDirector(conversationId: string): boolean {
@@ -309,18 +466,20 @@ export class TheaterEngine {
       throw new Error(`Conversation ${conversationId} is already bound to character ${this.actorByConvId.get(conversationId)}`)
     }
     if (this.directorConvId === conversationId) return
-    this.emit({ ts: nowIso(), type: 'director_bound', conversationId })
+    this.emit({ ts: nowIso(this.now()), type: 'director_bound', conversationId })
   }
 
   /**
    * Queue one Character to be claimed by the next subagent's SessionStart hook.
    * Enforces a strict single slot so concurrent spawns cannot cross-bind identities.
+   * Stale unclaimed slots older than `pendingSpawnTtlMs` auto-expire cleanly.
    */
   queueSpawn(input: {
     readonly actor: string
     readonly persona?: string
     readonly allowedTools?: readonly string[]
   }): PendingSpawn {
+    this.expirePendingSpawnIfStale()
     const actor = validateIdentifier('actor', input.actor)
     const persona = input.persona?.trim() ?? ''
     if (this.pendingSpawn !== null) {
@@ -332,23 +491,25 @@ export class TheaterEngine {
       throw new Error(`Character ${JSON.stringify(actor)} already exists`)
     }
     const allowedTools = normalizeAllowedTools(input.allowedTools)
+    const ts = nowIso(this.now())
     this.emit({
-      ts: nowIso(),
+      ts,
       type: 'spawn_queued',
       actor,
       persona,
       allowedTools,
     })
-    return { actor, persona, allowedTools }
+    return { actor, persona, allowedTools, queuedAt: ts }
   }
 
   /** Claim the single pendingSpawn slot on subagent SessionStart. */
   claimPendingSpawn(conversationId: string): PendingSpawn | null {
+    this.expirePendingSpawnIfStale()
     if (this.pendingSpawn === null) return null
     if (this.isDirector(conversationId) || this.actorByConvId.has(conversationId)) return null
     const claimed = this.pendingSpawn
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'actor_bound',
       actor: claimed.actor,
       conversationId,
@@ -357,24 +518,14 @@ export class TheaterEngine {
     return claimed
   }
 
-  /** Manual binding / cold recovery escape hatch. */
-  bindActor(actorInput: string, conversationId: string): { readonly actor: string; readonly conversationId: string } {
-    const actor = validateIdentifier('actor', actorInput)
-    if (conversationId.trim() === '') {
-      throw new Error('conversationId must be non-empty')
+  private assertKnownRecipients(recipients: readonly string[]): void {
+    const unknown = recipients.filter(id => !this.specs.has(id))
+    if (unknown.length > 0) {
+      const known = [...this.specs.keys()].join(', ') || '(none)'
+      throw new Error(
+        `Unknown recipient character(s) ${unknown.map(u => JSON.stringify(u)).join(', ')}; known: ${known}`,
+      )
     }
-    if (this.isDirector(conversationId)) {
-      throw new Error(`Cannot bind director conversation ${conversationId} as character ${actor}`)
-    }
-    const claimedPendingSpawn = this.pendingSpawn?.actor === actor
-    this.emit({
-      ts: nowIso(),
-      type: 'actor_bound',
-      actor,
-      conversationId,
-      claimedPendingSpawn,
-    })
-    return { actor, conversationId }
   }
 
   /** Zero-copy pass-through of a recorded Character output entry to selected recipients. */
@@ -391,9 +542,10 @@ export class TheaterEngine {
       throw new Error(`Refusing to forward private think entry ${JSON.stringify(ref)}`)
     }
     const recipients = dedupeRecipients(to)
+    this.assertKnownRecipients(recipients)
     const rendered = renderForwardedEntry(entry)
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'forwarded',
       ref,
       to: recipients,
@@ -409,13 +561,14 @@ export class TheaterEngine {
     readonly rendered: string
   } {
     const recipients = dedupeRecipients(to)
+    this.assertKnownRecipients(recipients)
     if (content.trim() === '') {
       throw new Error('deliver content must be non-empty')
     }
     const kind = parseDeliveryKind(rawKind)
     const rendered = renderDeliveredMessage(content, kind)
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'delivered',
       to: recipients,
       kind,
@@ -448,7 +601,7 @@ export class TheaterEngine {
     const ref = `${actor}:t${turn}:${index}`
     const cleanArgs = stripHostMetadata(rawArgs)
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'tool_recorded',
       ref,
       actor,
@@ -474,7 +627,7 @@ export class TheaterEngine {
     const index = current.length + 1
     const ref = `${actor}:t${turn}:${index}`
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'text_recorded',
       ref,
       actor,
@@ -493,7 +646,7 @@ export class TheaterEngine {
     const entries = this.currentTurnEntries.get(actor) ?? []
     const rendered = renderTurnForDirector(actor, turn, entries)
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'turn_settled',
       actor,
       turn,
@@ -511,7 +664,7 @@ export class TheaterEngine {
     const items = [...box]
     const turn = this.nextTurnByActor.get(actor) ?? 1
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'inbox_consumed',
       actor,
       turn,
@@ -525,7 +678,7 @@ export class TheaterEngine {
     if (this.directorPendingPush.length === 0) return null
     const items = [...this.directorPendingPush]
     this.emit({
-      ts: nowIso(),
+      ts: nowIso(this.now()),
       type: 'director_push_consumed',
       count: items.length,
     })
@@ -587,29 +740,260 @@ export class TheaterEngine {
     }
     return {
       theaterId: this.theaterId,
+      title: this.title,
       directorConvId: this.directorConvId,
       pendingSpawn: this.pendingSpawn?.actor ?? null,
       actors,
       inboxes,
       pendingDirectorPushes: this.directorPendingPush.length,
-      refs: [...this.entriesByRef.values()],
+      entryCount: this.entriesByRef.size,
     }
   }
 }
 
-/** Lazy per-theaterId registry backed by append-only JSONL EventStores on disk. */
+/**
+ * Multi-performance Theater registry backed by append-only JSONL EventStores on disk.
+ * Maintains server-wide `conversationId -> theaterId` routing indexes and enforces the
+ * global single-slot `pendingSpawn` guard across concurrent performances.
+ */
 export class TheaterRegistry {
   private readonly engines = new Map<string, TheaterEngine>()
+  private readonly actorTheaterByConvId = new Map<string, string>()
+  private readonly directorTheaterByConvId = new Map<string, { readonly theaterId: string; readonly boundAt: string }>()
+  private readonly theatersChangeListeners = new Set<() => void>()
+  private activeTheaterId: string | null = null
+  private readonly now: () => number
 
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    private readonly options: TheaterEngineOptions = {},
+  ) {
+    this.now = options.now ?? (() => Date.now())
+    this.loadExistingTheaters()
+  }
+
+  private loadExistingTheaters(): void {
+    const resolvedDir = path.resolve(this.dataDir)
+    if (!fs.existsSync(resolvedDir)) return
+    let newest: { id: string; updatedAt: string } | null = null
+    for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !IDENTIFIER_PATTERN.test(entry.name)) continue
+      const filePath = path.join(resolvedDir, entry.name, 'events.jsonl')
+      if (!fs.existsSync(filePath)) continue
+      const engine = this.get(entry.name)
+      const updatedAt = engine.getLastUpdatedAt()
+      if (updatedAt !== null && (newest === null || updatedAt.localeCompare(newest.updatedAt) > 0)) {
+        newest = { id: entry.name, updatedAt }
+      }
+    }
+    if (newest !== null) {
+      this.activeTheaterId = newest.id
+    }
+  }
+
+  private notifyTheatersChange(): void {
+    for (const listener of this.theatersChangeListeners) {
+      listener()
+    }
+  }
+
+  private indexDirector(convId: string, theaterId: string, boundAt: string): void {
+    const existing = this.directorTheaterByConvId.get(convId)
+    if (existing === undefined || boundAt.localeCompare(existing.boundAt) >= 0) {
+      this.directorTheaterByConvId.set(convId, { theaterId, boundAt })
+    }
+  }
+
+  private attachEngine(engine: TheaterEngine): void {
+    const dirConvId = engine.getDirectorConvId()
+    const dirBoundAt = engine.getDirectorBoundAt()
+    if (dirConvId !== null) {
+      this.indexDirector(dirConvId, engine.theaterId, dirBoundAt ?? '')
+    }
+    for (const actorConvId of engine.getBoundActorConvIds()) {
+      this.actorTheaterByConvId.set(actorConvId, engine.theaterId)
+    }
+
+    engine.subscribe(event => {
+      if (event.type === 'theater_created') {
+        this.activeTheaterId = engine.theaterId
+        this.notifyTheatersChange()
+        return
+      }
+      if (event.type === 'director_bound') {
+        this.indexDirector(event.conversationId, engine.theaterId, event.ts)
+        if (this.activeTheaterId === null) {
+          this.activeTheaterId = engine.theaterId
+        }
+      } else if (event.type === 'actor_bound') {
+        this.actorTheaterByConvId.set(event.conversationId, engine.theaterId)
+      }
+      if (engine.getEvents().length === 1) {
+        if (this.activeTheaterId === null) {
+          this.activeTheaterId = engine.theaterId
+        }
+        this.notifyTheatersChange()
+      }
+    })
+  }
+
+  subscribeTheatersChange(listener: () => void): () => void {
+    this.theatersChangeListeners.add(listener)
+    return () => {
+      this.theatersChangeListeners.delete(listener)
+    }
+  }
+
+  touchDirector(conversationId: string, theaterId: string): void {
+    if (conversationId.trim() === '') return
+    const normalized = validateIdentifier('theaterId', theaterId)
+    this.directorTheaterByConvId.set(conversationId, {
+      theaterId: normalized,
+      boundAt: nowIso(this.now()),
+    })
+  }
+
+  getActiveTheaterId(): string | null {
+    return this.activeTheaterId
+  }
+
+  getTheaterIdByActorConvId(conversationId: string): string | undefined {
+    return this.actorTheaterByConvId.get(conversationId)
+  }
+
+  getTheaterIdByDirectorConvId(conversationId: string): string | undefined {
+    return this.directorTheaterByConvId.get(conversationId)?.theaterId
+  }
+
+  isKnownConvId(conversationId: string): boolean {
+    return this.actorTheaterByConvId.has(conversationId) || this.directorTheaterByConvId.has(conversationId)
+  }
 
   get(theaterId = 'default'): TheaterEngine {
     const normalized = validateIdentifier('theaterId', theaterId)
     let engine = this.engines.get(normalized)
     if (engine === undefined) {
-      engine = new TheaterEngine(normalized, new JsonlEventStore(this.dataDir, normalized))
+      engine = new TheaterEngine(normalized, new JsonlEventStore(this.dataDir, normalized), this.options)
       this.engines.set(normalized, engine)
+      this.attachEngine(engine)
     }
     return engine
+  }
+
+  has(theaterId: string): boolean {
+    const normalized = validateIdentifier('theaterId', theaterId)
+    const loaded = this.engines.get(normalized)
+    if (loaded !== undefined && loaded.getEvents().length > 0) return true
+    const filePath = path.join(path.resolve(this.dataDir), normalized, 'events.jsonl')
+    return fs.existsSync(filePath)
+  }
+
+  peek(theaterId: string): TheaterEngine | null {
+    const normalized = validateIdentifier('theaterId', theaterId)
+    if (!this.has(normalized)) return null
+    return this.get(normalized)
+  }
+
+  createTheater(input: { readonly title?: string } = {}): TheaterEngine {
+    let id = generateTheaterId(this.now())
+    while (this.has(id)) {
+      id = generateTheaterId(this.now())
+    }
+    const engine = this.get(id)
+    engine.markCreated(input.title)
+    this.activeTheaterId = id
+    return engine
+  }
+
+  /** Find the single active (non-expired) unclaimed pendingSpawn across all performances. */
+  findGlobalPendingSpawn(): { readonly engine: TheaterEngine; readonly pending: PendingSpawn } | null {
+    for (const engine of this.engines.values()) {
+      engine.expirePendingSpawnIfStale()
+      const pending = engine.getPendingSpawn()
+      if (pending !== null) {
+        return { engine, pending }
+      }
+    }
+    return null
+  }
+
+  /**
+   * Enforces the server-wide single-slot `pendingSpawn` across all performances
+   * because Antigravity SessionStart hooks carry no parentConversationId.
+   */
+  queueSpawn(
+    theaterId: string,
+    input: {
+      readonly actor: string
+      readonly persona?: string
+      readonly allowedTools?: readonly string[]
+    },
+  ): PendingSpawn {
+    const normalized = validateIdentifier('theaterId', theaterId)
+    const active = this.findGlobalPendingSpawn()
+    if (active !== null && active.engine.theaterId !== normalized) {
+      throw new Error(
+        `Cannot spawn ${JSON.stringify(input.actor)} in theater ${JSON.stringify(normalized)} while theater ${JSON.stringify(active.engine.theaterId)} still has unclaimed pendingSpawn ${JSON.stringify(active.pending.actor)}; invoke_subagent serially one character at a time`,
+      )
+    }
+    const engine = this.get(normalized)
+    return engine.queueSpawn(input)
+  }
+
+  resolveForDirector(explicitTheaterId?: string, urlDefaultTheaterId?: string): TheaterEngine {
+    const explicit = explicitTheaterId?.trim()
+    if (explicit) {
+      const normalized = validateIdentifier('theaterId', explicit)
+      if (!this.has(normalized)) {
+        const known = this.listTheaters().map(t => t.id).join(', ') || '(none)'
+        throw new Error(`Theater ${JSON.stringify(normalized)} not found; existing: ${known}`)
+      }
+      return this.get(normalized)
+    }
+    const urlDefault = urlDefaultTheaterId?.trim()
+    if (urlDefault) {
+      return this.get(urlDefault)
+    }
+    if (this.activeTheaterId !== null) {
+      return this.get(this.activeTheaterId)
+    }
+    throw new Error('No active theater; call theater_new first')
+  }
+
+  listTheaters(): readonly TheaterSummary[] {
+    const ids = new Set<string>()
+    for (const [id, engine] of this.engines.entries()) {
+      if (engine.getEvents().length > 0) ids.add(id)
+    }
+    const resolvedDir = path.resolve(this.dataDir)
+    if (fs.existsSync(resolvedDir)) {
+      for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !IDENTIFIER_PATTERN.test(entry.name)) continue
+        const filePath = path.join(resolvedDir, entry.name, 'events.jsonl')
+        if (fs.existsSync(filePath)) {
+          ids.add(entry.name)
+        }
+      }
+    }
+    const summaries: TheaterSummary[] = []
+    for (const id of ids) {
+      const engine = this.get(id)
+      const events = engine.getEvents()
+      if (events.length === 0) continue
+      summaries.push({
+        id,
+        title: engine.getTitle(),
+        actorCount: engine.getActorCount(),
+        eventCount: events.length,
+        updatedAt: engine.getLastUpdatedAt(),
+      })
+    }
+    summaries.sort((a, b) => {
+      if (a.updatedAt === b.updatedAt) return a.id.localeCompare(b.id)
+      if (a.updatedAt === null) return 1
+      if (b.updatedAt === null) return -1
+      return b.updatedAt.localeCompare(a.updatedAt)
+    })
+    return summaries
   }
 }

@@ -4,10 +4,12 @@ Minimal **Meta-Agent Director → Sub-agent Characters** theater kernel built on
 
 ## Architecture Highlights
 
-- **Single local HTTP daemon, two isolated MCP endpoints**:
-  - `POST /mcp?role=director` — exposes `theater_spawn`, `theater_forward`, `theater_deliver`, `theater_inspect`, `theater_state`, `theater_bind_actor`
-  - `POST /mcp?role=character` — exposes `think`, `speak`, `act`, `perceive` (**zero `actor` parameter**, all `eager: true`)
-  - `POST /hook` — receives Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`)
+- **Single local HTTP daemon, two isolated MCP endpoints + built-in Monitor UI**:
+  - `GET /` — Read-only live Monitor UI (God-view stage feed, private `think` toggle, single-actor POV visibility inspector, pending `inbox` drawer, and event-sourced time-travel replay)
+  - `GET /api/theaters`, `GET /api/theaters/:id/events`, `GET /api/theaters/:id/stream` (SSE) — Read-only observability & live event stream APIs
+  - `POST /mcp?role=director` — exposes `theater_new`, `theater_list`, `theater_spawn`, `theater_forward`, `theater_deliver`, `theater_inspect`, `theater_state` (optional `theaterId` only when switching/disambiguating), plus the Antigravity **MCP App** (`ui://theater/monitor.html`, `theater_open_monitor` side-pane entrypoint, and app-only `theater_app_snapshot`)
+  - `POST /mcp?role=character` — exposes `think`, `speak`, `act`, `perceive` (**zero `actor` or `theaterId` parameter**, all `eager: true`)
+  - `POST /hook` — receives Antigravity lifecycle hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop`) and routes them automatically across multiple performances via `conversationId` + server-wide single-slot `pendingSpawn`
   - `GET /health` — liveness check
 - **Unforgeable character identity (`PostToolUse` commit)**:
   - Character tools expose no `actor` parameter and return stateless acknowledgments.
@@ -34,7 +36,7 @@ Optional CLI flags / environment variables:
 
 ```bash
 node dist/cli.js serve --port 38471 --host 127.0.0.1 --data-dir ./.theater
-# Env: THEATER_MCP_PORT, THEATER_MCP_HOST, THEATER_DATA_DIR, THEATER_ID
+# Env: THEATER_MCP_PORT, THEATER_MCP_HOST, THEATER_DATA_DIR
 ```
 
 ## Using in Antigravity App
@@ -48,7 +50,7 @@ node dist/cli.js serve --port 38471 --host 127.0.0.1 --data-dir ./.theater
 
 `agents-theater-mcp` ships only the generic `theater-character` subagent shell to keep the core repository clean and MIT-licensed. External preset character packs (for example from a separate `agents-theater-casts` repository) can be mounted alongside `agents-theater` without modifying this repo:
 
-- Install via CLI: `agy plugin install <path-to-cast-pack>`
-- Or symlink locally into `.agents/plugins/agents-theater-cast-*` (already ignored by `.gitignore`)
+- Install via CLI (recommended): `agy plugin install <path-to-cast-pack>` (toggle anytime with `agy plugin enable|disable <pack-name>`)
+- Or copy the pack directory locally into `.agents/plugins/agents-theater-cast-*` (already ignored by `.gitignore`; note: Antigravity plugin discovery does not follow symlinks under `.agents/plugins/`)
 
 Each external cast pack should omit root `hooks.json` and `mcp_config.json` (reusing `agents-theater`'s hooks) and give every character agent `tools: [send_message]` plus inline `mcpServers: [theater-char]`. In `theater-director`, call `theater_spawn({ actor: "alice" })` (`persona` is optional — omit it to rely solely on the preset agent's System Prompt, or pass a brief scene addendum), then invoke `invoke_subagent({ TypeName: "<preset-agent-name>", ... })`.

@@ -16,14 +16,18 @@
     "./server": "./dist/server.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build:server": "tsc -p tsconfig.json",
+    "build:ui": "tsc -p tsconfig.ui.json --noEmit && node scripts/build-ui.mjs",
+    "build": "pnpm run build:server && pnpm run build:ui",
     "clean": "rm -rf dist dist-test",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
     "check": "pnpm run build && pnpm run test",
     "serve": "node dist/cli.js serve"
   },
   "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3"
   },
   "dependencies": {

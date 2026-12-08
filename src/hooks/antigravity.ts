@@ -1,8 +1,9 @@
 import fs from 'node:fs'
-import type { TheaterEngine } from '../core/engine.js'
+import type { TheaterEngine, TheaterRegistry } from '../core/engine.js'
 import {
   CHARACTER_TOOL_NAMES,
   DIRECTOR_TOOL_NAMES,
+  IDENTIFIER_PATTERN,
   type CharacterToolName,
   type DirectorToolName,
 } from '../core/types.js'
@@ -108,6 +109,78 @@ export class AntigravityHookAdapter {
     return `${theaterId}:${convId}`
   }
 
+  /**
+   * Resolve which TheaterEngine should handle an incoming Antigravity Hook event across
+   * multiple performances using unforgeable `conversationId` routing and the global
+   * single-slot `pendingSpawn` guard. Returns `null` for unrelated Antigravity sessions.
+   */
+  resolveEngine(
+    registry: TheaterRegistry,
+    payload: AntigravityHookInput,
+    explicitTheaterId?: string,
+  ): TheaterEngine | null {
+    if (explicitTheaterId !== undefined && explicitTheaterId.trim() !== '') {
+      return registry.get(explicitTheaterId.trim())
+    }
+
+    const event = payload.hookEventName
+    const convId = payload.conversationId
+    if (typeof event !== 'string' || typeof convId !== 'string' || convId.trim() === '') {
+      return null
+    }
+
+    if (event === 'SessionStart') {
+      if (registry.isKnownConvId(convId)) return null
+      const active = registry.findGlobalPendingSpawn()
+      return active?.engine ?? null
+    }
+
+    const actorTheaterId = registry.getTheaterIdByActorConvId(convId)
+    if (actorTheaterId !== undefined) {
+      return registry.get(actorTheaterId)
+    }
+
+    if (event === 'PreInvocation') {
+      const directorTheaterId = registry.getTheaterIdByDirectorConvId(convId)
+      return directorTheaterId !== undefined ? registry.get(directorTheaterId) : null
+    }
+
+    if (event === 'PostToolUse') {
+      if (typeof payload.error === 'string' && payload.error.trim() !== '') {
+        return null
+      }
+      const unwrapped = unwrapToolInvocation(payload.toolCall)
+      if (unwrapped === null) return null
+      const dirTool = matchDirectorTool(unwrapped.toolName)
+      if (dirTool === null || dirTool === 'theater_list') return null
+
+      const argTheaterId = typeof unwrapped.args.theaterId === 'string'
+        && IDENTIFIER_PATTERN.test(unwrapped.args.theaterId.trim())
+        ? unwrapped.args.theaterId.trim()
+        : undefined
+
+      const targetId = argTheaterId ?? registry.getActiveTheaterId()
+      if (targetId === null || !registry.has(targetId)) {
+        return null
+      }
+      const engine = registry.get(targetId)
+      registry.touchDirector(convId, engine.theaterId)
+      return engine
+    }
+
+    return null
+  }
+
+  handleWithRegistry(
+    registry: TheaterRegistry,
+    payload: AntigravityHookInput,
+    explicitTheaterId?: string,
+  ): AntigravityHookOutput {
+    const engine = this.resolveEngine(registry, payload, explicitTheaterId)
+    if (engine === null) return {}
+    return this.handle(engine, payload)
+  }
+
   handle(engine: TheaterEngine, payload: AntigravityHookInput): AntigravityHookOutput {
     const event = payload.hookEventName
     const convId = payload.conversationId
@@ -138,9 +211,19 @@ export class AntigravityHookAdapter {
           injectSteps: [{ systemMessage: { systemMessage: pushed } }],
         }
       }
+      const actor = engine.getActorByConvId(convId)
+      if (actor !== undefined) {
+        engine.recordRuntimeEvent({
+          ts: new Date().toISOString(),
+          type: 'actor_status',
+          actor,
+          status: 'active',
+          detail: payload.invocationNum === 0 ? 'wake' : `step:${payload.invocationNum ?? 0}`,
+        })
+      }
       // Strictly drain character inbox ONLY at invocationNum === 0 (start of a fresh wake-up)
       // to prevent mid-turn message injection right after `think`.
-      if (engine.getActorByConvId(convId) !== undefined && payload.invocationNum === 0) {
+      if (actor !== undefined && payload.invocationNum === 0) {
         const delivered = engine.drainActorInboxByConvId(convId)
         if (delivered === null) return {}
         return {
@@ -156,18 +239,34 @@ export class AntigravityHookAdapter {
       const unwrapped = unwrapToolInvocation(payload.toolCall)
       if (unwrapped === null) return {}
       if (matchDirectorTool(unwrapped.toolName) !== null) {
+        const reason = `Character ${actor} is not permitted to invoke Director tool ${unwrapped.toolName}`
+        engine.recordRuntimeEvent({
+          ts: new Date().toISOString(),
+          type: 'tool_denied',
+          actor,
+          tool: unwrapped.toolName,
+          reason,
+        })
         return {
           decision: 'deny',
-          reason: `Character ${actor} is not permitted to invoke Director tool ${unwrapped.toolName}`,
+          reason,
         }
       }
       const charTool = matchCharacterTool(unwrapped.toolName)
       if (charTool !== null) {
         const spec = engine.getActorSpec(actor)
         if (spec !== undefined && !spec.allowedTools.includes(charTool)) {
+          const reason = `Character ${actor} is not permitted to use tool ${charTool}`
+          engine.recordRuntimeEvent({
+            ts: new Date().toISOString(),
+            type: 'tool_denied',
+            actor,
+            tool: charTool,
+            reason,
+          })
           return {
             decision: 'deny',
-            reason: `Character ${actor} is not permitted to use tool ${charTool}`,
+            reason,
           }
         }
       }
@@ -175,15 +274,27 @@ export class AntigravityHookAdapter {
     }
 
     if (event === 'PostToolUse') {
-      // Never commit failed or timed-out tool calls into the Event Log.
+      const unwrapped = unwrapToolInvocation(payload.toolCall)
+      // Never commit failed or timed-out tool calls into the Event Log,
+      // but surface an ephemeral diagnostic event for live monitors.
       if (typeof payload.error === 'string' && payload.error.trim() !== '') {
+        const actor = engine.getActorByConvId(convId)
+        if (actor !== undefined) {
+          engine.recordRuntimeEvent({
+            ts: new Date().toISOString(),
+            type: 'tool_error',
+            actor,
+            tool: unwrapped?.toolName ?? 'unknown',
+            error: payload.error.trim(),
+          })
+        }
         return {}
       }
-      const unwrapped = unwrapToolInvocation(payload.toolCall)
       if (unwrapped === null) return {}
 
-      // Auto-bind Director conversation on its first successful theater_* tool call.
-      if (matchDirectorTool(unwrapped.toolName) !== null && engine.getActorByConvId(convId) === undefined) {
+      // Auto-bind Director conversation on its first successful theater-scoped tool call.
+      const dirTool = matchDirectorTool(unwrapped.toolName)
+      if (dirTool !== null && dirTool !== 'theater_list' && engine.getActorByConvId(convId) === undefined) {
         engine.bindDirector(convId)
         return {}
       }
@@ -203,13 +314,31 @@ export class AntigravityHookAdapter {
       if (!this.terminatePending.has(key)) return {}
       this.terminatePending.delete(key)
       engine.flushTurnByConvId(convId)
+      const actor = engine.getActorByConvId(convId)
+      if (actor !== undefined) {
+        engine.recordRuntimeEvent({
+          ts: new Date().toISOString(),
+          type: 'actor_status',
+          actor,
+          status: 'idle',
+          detail: 'turn_settled',
+        })
+      }
       return { terminationBehavior: 'terminate' }
     }
 
     if (event === 'Stop') {
       // Bitter Lesson fallback: if a Character stops cleanly without calling an ending tool
       // (e.g. plain-text derailment or think-only turn), still capture and push to Director.
-      if (engine.getActorByConvId(convId) === undefined) return {}
+      const actor = engine.getActorByConvId(convId)
+      if (actor === undefined) return {}
+      engine.recordRuntimeEvent({
+        ts: new Date().toISOString(),
+        type: 'actor_status',
+        actor,
+        status: 'idle',
+        detail: payload.terminationReason ?? 'stop',
+      })
       if (payload.terminationReason === 'TERMINAL_CUSTOM_HOOK') return {}
       if (payload.terminationReason === 'NO_TOOL_CALL') {
         const plainText = readLastAssistantTextFromTranscript(payload.transcriptPath)

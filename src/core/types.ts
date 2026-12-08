@@ -4,14 +4,54 @@ export type CharacterToolName = (typeof CHARACTER_TOOL_NAMES)[number]
 export const ENDING_CHARACTER_TOOLS = new Set<CharacterToolName>(['speak', 'act', 'perceive'])
 
 export const DIRECTOR_TOOL_NAMES = [
+  'theater_new',
+  'theater_list',
   'theater_spawn',
   'theater_forward',
   'theater_deliver',
   'theater_inspect',
   'theater_state',
-  'theater_bind_actor',
+  'theater_open_monitor',
 ] as const
 export type DirectorToolName = (typeof DIRECTOR_TOOL_NAMES)[number]
+
+export type ActorRuntimeStatus = 'active' | 'idle'
+
+export type RuntimeEvent =
+  | {
+      readonly ts: string
+      readonly type: 'actor_status'
+      readonly actor: string
+      readonly status: ActorRuntimeStatus
+      readonly detail?: string
+    }
+  | {
+      readonly ts: string
+      readonly type: 'tool_error'
+      readonly actor: string
+      readonly tool: string
+      readonly error: string
+    }
+  | {
+      readonly ts: string
+      readonly type: 'tool_denied'
+      readonly actor: string
+      readonly tool: string
+      readonly reason: string
+    }
+
+export interface TheaterSummary {
+  readonly id: string
+  readonly title: string | null
+  readonly actorCount: number
+  readonly eventCount: number
+  readonly updatedAt: string | null
+}
+
+export interface TheaterRuntimeSnapshot {
+  readonly actorStatuses: Readonly<Record<string, ActorRuntimeStatus>>
+  readonly recentEvents: readonly RuntimeEvent[]
+}
 
 export const DELIVERY_KINDS = ['world', 'perception', 'warning'] as const
 export type DeliveryKind = (typeof DELIVERY_KINDS)[number]
@@ -42,6 +82,7 @@ export interface PendingSpawn {
   readonly actor: string
   readonly persona: string
   readonly allowedTools: readonly CharacterToolName[]
+  readonly queuedAt: string
 }
 
 export type OutputEntry =
@@ -70,6 +111,7 @@ export interface ActorTurnRecord {
 }
 
 export type TheaterEvent =
+  | { readonly ts: string; readonly type: 'theater_created'; readonly title?: string }
   | { readonly ts: string; readonly type: 'director_bound'; readonly conversationId: string }
   | {
       readonly ts: string
@@ -77,6 +119,12 @@ export type TheaterEvent =
       readonly actor: string
       readonly persona: string
       readonly allowedTools: readonly CharacterToolName[]
+    }
+  | {
+      readonly ts: string
+      readonly type: 'spawn_cancelled'
+      readonly actor: string
+      readonly reason: string
     }
   | {
       readonly ts: string
@@ -141,6 +189,7 @@ export type TheaterEvent =
 
 export interface TheaterStateSnapshot {
   readonly theaterId: string
+  readonly title: string | null
   readonly directorConvId: string | null
   readonly pendingSpawn: string | null
   readonly actors: Readonly<Record<string, {
@@ -150,5 +199,5 @@ export interface TheaterStateSnapshot {
   }>>
   readonly inboxes: Readonly<Record<string, readonly string[]>>
   readonly pendingDirectorPushes: number
-  readonly refs: readonly OutputEntry[]
+  readonly entryCount: number
 }

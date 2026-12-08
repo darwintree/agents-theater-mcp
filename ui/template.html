@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Agents Theater Monitor</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-title">Agents Theater</span>
+        <select id="theater-select" class="theater-select" aria-label="选择剧场"></select>
+        <span id="conn-pill" class="status-pill is-connecting">连接中...</span>
+        <span id="spawn-lock-pill" class="warn-pill" hidden></span>
+        <span id="push-count-pill" class="warn-pill" hidden></span>
+      </div>
+      <div class="topbar-right">
+        <label class="toggle-label">
+          <input id="toggle-think" type="checkbox" checked />
+          <span>显示内心 think</span>
+        </label>
+        <label class="toggle-label">
+          <input id="toggle-system" type="checkbox" />
+          <span>登记事件</span>
+        </label>
+      </div>
+    </header>
+
+    <section id="diag-banner" class="diag-banner" aria-live="polite" hidden></section>
+
+    <main class="workspace">
+      <aside id="cast-rail" class="cast-rail" aria-label="角色花名册"></aside>
+      <section id="stage-feed" class="stage-feed" aria-label="舞台时间线"></section>
+    </main>
+
+    <footer class="replay-bar">
+      <label for="replay-slider" class="toggle-label"><span>时间轴</span></label>
+      <input id="replay-slider" class="replay-slider" type="range" min="0" max="0" value="0" />
+      <span id="replay-label" class="replay-label">事件 0 / 0</span>
+      <button id="btn-live" class="btn-ghost" type="button" disabled>回到实时</button>
+    </footer>
+  </div>
+  <script type="module">/*__INLINE_JS__*/</script>
+</body>
+</html>
