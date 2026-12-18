@@ -527,6 +527,7 @@ html, body {
 .pill-out-speak { background: rgba(37, 99, 235, 0.15); color: var(--brand-accent); }
 .pill-out-act { background: rgba(124, 58, 237, 0.15); color: #7c3aed; }
 .pill-out-perceive { background: rgba(13, 148, 136, 0.15); color: #0d9488; }
+.pill-out-recall { background: rgba(217, 119, 6, 0.16); color: #b45309; }
 .pill-out-think { background: rgba(100, 116, 139, 0.18); color: var(--text-muted); }
 
 .ref-code {

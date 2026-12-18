@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
+import { findPresetCard } from '../src/core/cast.js'
 import { TheaterEngine, TheaterRegistry } from '../src/core/engine.js'
 import { JsonlEventStore, MemoryEventStore } from '../src/core/event-store.js'
 
@@ -33,12 +34,14 @@ describe('TheaterEngine', () => {
     )
   })
 
-  it('forwards speak/act/perceive verbatim, blocks private think, and strips toolSummary', () => {
+  it('forwards speak/act verbatim, blocks think/perceive/recall verbatim forward, and strips toolSummary', () => {
     const engine = new TheaterEngine('t2', new MemoryEventStore())
     engine.queueSpawn({ actor: 'alice', persona: 'Agent Alice' })
     engine.claimPendingSpawn('conv-alice')
     engine.queueSpawn({ actor: 'bob', persona: 'Agent Bob' })
     engine.claimPendingSpawn('conv-bob')
+    engine.queueSpawn({ actor: 'carol', persona: 'Agent Carol' })
+    engine.claimPendingSpawn('conv-carol')
 
     const t1 = engine.recordToolByConvId('conv-alice', 'think', {
       thought: 'Secret suspicion',
@@ -55,18 +58,44 @@ describe('TheaterEngine', () => {
     })
     assert.equal(t2?.entry.ref, 'alice:t1:2')
     assert.equal(t2?.shouldTerminate, true)
+    engine.flushTurnByConvId('conv-alice')
 
-    // Forwarding private think must be hard-rejected
+    // perceive and recall both end the turn and must be blocked from verbatim forward
+    const p1 = engine.recordToolByConvId('conv-alice', 'perceive', {
+      content: 'Check if steam is rising under Bob sleeve',
+    })
+    assert.equal(p1?.entry.ref, 'alice:t2:1')
+    assert.equal(p1?.shouldTerminate, true)
+    engine.flushTurnByConvId('conv-alice')
+
+    const r1 = engine.recordToolByConvId('conv-alice', 'recall', {
+      content: 'Recall what the commander briefed 12 hours ago',
+    })
+    assert.equal(r1?.entry.ref, 'alice:t3:1')
+    assert.equal(r1?.shouldTerminate, true)
+    engine.flushTurnByConvId('conv-alice')
+
+    // Forwarding private think / perceive / recall verbatim must be hard-rejected
     assert.throws(
       () => engine.forward('alice:t1:1', ['bob']),
       /Refusing to forward private think entry/,
     )
+    assert.throws(
+      () => engine.forward('alice:t2:1', ['bob']),
+      /Refusing to forward perceive entry.*observable outward behavior/,
+    )
+    assert.throws(
+      () => engine.forward('alice:t3:1', ['bob']),
+      /Refusing to forward private recall entry/,
+    )
 
     const fwd = engine.forward('alice:t1:2', ['bob', 'bob'])
     assert.deepEqual(fwd.to, ['bob'])
+    assert.deepEqual(fwd.notDelivered, ['carol'])
     assert.equal(fwd.rendered, '[alice 对 bob 说] Did you bring the key?')
 
-    engine.deliver(['bob'], 'Carol has mud on her boots.', 'perception')
+    const delivered = engine.deliver(['bob'], 'Carol has mud on her boots.', 'perception')
+    assert.deepEqual(delivered.notDelivered, ['alice', 'carol'])
     const inbox = engine.drainActorInboxByConvId('conv-bob')
     assert.equal(
       inbox,
@@ -154,6 +183,54 @@ describe('TheaterEngine', () => {
       assert.equal(perfB.claimPendingSpawn('conv-bob')?.actor, 'bob')
       registry.queueSpawn(perfA.theaterId, { actor: 'alice', persona: 'Harbor witness v2' })
       assert.equal(perfA.claimPendingSpawn('conv-alice')?.actor, 'alice')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('loads preset cards safely from plugin directories, persists them across restart, and formats rejection warnings', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theater-mcp-cast-'))
+    try {
+      const agentsDir = path.join(tmpDir, 'plugins', 'cast-fz', 'agents')
+      fs.mkdirSync(agentsDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(agentsDir, 'fz-gilgamesh.md'),
+        [
+          '---',
+          'name: fz-gilgamesh',
+          'mainAgent: false',
+          'subagent: true',
+          '---',
+          '',
+          '# 角色：吉尔伽美什',
+          '普天之下，唯有本王一人配称为王。',
+        ].join('\n'),
+      )
+
+      // Path traversal must be rejected
+      assert.equal(findPresetCard('../secret', [path.join(tmpDir, 'plugins')]), null)
+
+      const loaded = findPresetCard('fz-gilgamesh', [path.join(tmpDir, 'plugins')])
+      assert.ok(loaded !== null)
+      assert.equal(loaded.pack, 'cast-fz')
+      assert.doesNotMatch(loaded.content, /mainAgent:/)
+      assert.match(loaded.content, /唯有本王一人配称为王/)
+
+      const dataDir = path.join(tmpDir, 'data')
+      const engine1 = new TheaterEngine('banquet', new JsonlEventStore(dataDir, 'banquet'))
+      engine1.queueSpawn({ actor: 'gilgamesh', agent: loaded.agent, card: loaded.content })
+      engine1.claimPendingSpawn('conv-gil')
+      engine1.deliver(['gilgamesh'], '上一拍行动已被驳回：英雄王不会向凡人道歉。', 'warning')
+
+      const inbox = engine1.drainActorInboxByConvId('conv-gil')
+      assert.match(inbox ?? '', /\[世界裁定\/驳回\]/)
+      assert.match(inbox ?? '', /不要跳出角色道歉/)
+
+      // Cold restart preserves preset card in inspect()
+      const engine2 = new TheaterEngine('banquet', new JsonlEventStore(dataDir, 'banquet'))
+      const report = engine2.inspect('gilgamesh')
+      assert.match(report, /预置子代理: fz-gilgamesh/)
+      assert.match(report, /唯有本王一人配称为王/)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }

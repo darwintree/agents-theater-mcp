@@ -1,7 +1,8 @@
-export const CHARACTER_TOOL_NAMES = ['think', 'speak', 'act', 'perceive'] as const
+export const CHARACTER_TOOL_NAMES = ['think', 'speak', 'act', 'perceive', 'recall'] as const
 export type CharacterToolName = (typeof CHARACTER_TOOL_NAMES)[number]
 
-export const ENDING_CHARACTER_TOOLS = new Set<CharacterToolName>(['speak', 'act', 'perceive'])
+export const ENDING_CHARACTER_TOOLS = new Set<CharacterToolName>(['speak', 'act', 'perceive', 'recall'])
+export const NON_FORWARDABLE_CHARACTER_TOOLS = new Set<CharacterToolName>(['think', 'perceive', 'recall'])
 
 export const DIRECTOR_TOOL_NAMES = [
   'theater_new',
@@ -73,6 +74,8 @@ export function parseDeliveryKind(value: unknown): DeliveryKind {
 
 export interface ActorSpec {
   readonly id: string
+  readonly agent?: string
+  readonly card?: string
   readonly persona: string
   readonly allowedTools: readonly CharacterToolName[]
   readonly conversationId?: string
@@ -117,6 +120,8 @@ export type TheaterEvent =
       readonly ts: string
       readonly type: 'spawn_queued'
       readonly actor: string
+      readonly agent?: string
+      readonly card?: string
       readonly persona: string
       readonly allowedTools: readonly CharacterToolName[]
     }

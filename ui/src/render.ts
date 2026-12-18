@@ -246,7 +246,7 @@ function renderStageCard(item: StageItem, ui: UiViewState, actions: RenderAction
     return card
   }
 
-  // Output item (think / speak / act / perceive / text)
+  // Output item (think / speak / act / perceive / recall / text)
   const card = el('article', `stage-card stage-output is-${item.outputKind}`)
   card.style.setProperty('--actor-color', colorForActor(item.actor))
 
@@ -256,7 +256,8 @@ function renderStageCard(item: StageItem, ui: UiViewState, actions: RenderAction
     think: '内心 think',
     speak: '台词 speak',
     act: '行动 act',
-    perceive: '探查 perceive',
+    perceive: '观察 perceive',
+    recall: '回忆 recall',
     text: '脱轨纯文本',
   }
   header.append(
@@ -278,6 +279,14 @@ function renderStageCard(item: StageItem, ui: UiViewState, actions: RenderAction
   if (item.outputKind === 'think') {
     const foot = el('div', 'card-foot')
     foot.append(el('span', 'visibility-note is-private', '私密内心 · 仅 Director 可见（系统禁止转发）'))
+    card.append(foot)
+  } else if (item.outputKind === 'recall') {
+    const foot = el('div', 'card-foot')
+    foot.append(el('span', 'visibility-note is-private', '私密回忆 · 仅 Director 可见（系统禁止转发）'))
+    card.append(foot)
+  } else if (item.outputKind === 'perceive') {
+    const foot = el('div', 'card-foot')
+    foot.append(el('span', 'visibility-note is-private', '主动观察 · 禁止原样转发（导演可酌情投递外在表现）'))
     card.append(foot)
   } else {
     const foot = el('div', 'card-foot')

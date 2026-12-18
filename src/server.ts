@@ -11,6 +11,7 @@ export interface TheaterServerOptions {
   readonly dataDir: string
   readonly host?: string
   readonly port?: number
+  readonly castDirs?: readonly string[]
 }
 
 export interface TheaterServerHandle {
@@ -212,6 +213,7 @@ export function createTheaterServer(options: TheaterServerOptions): TheaterServe
           ...(explicitTheaterId !== undefined ? { explicitUrlTheaterId: explicitTheaterId } : {}),
           serverOrigin: getOrigin(),
           loadMonitorHtml,
+          ...(options.castDirs !== undefined ? { castDirs: options.castDirs } : {}),
         })
         const transport = new StreamableHTTPServerTransport({
           enableJsonResponse: true,

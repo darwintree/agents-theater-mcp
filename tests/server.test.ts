@@ -51,7 +51,7 @@ describe('Official MCP SDK Streamable HTTP + Hook server integration', () => {
       // Official MCP Client connects to character endpoint
       charClient = await connectMcpClient(`${base}/mcp?role=character&theater=demo`)
       const { tools: charTools } = await charClient.listTools()
-      assert.deepEqual(charTools.map(t => t.name), ['think', 'speak', 'act', 'perceive'])
+      assert.deepEqual(charTools.map(t => t.name), ['think', 'speak', 'act', 'perceive', 'recall'])
       for (const tool of charTools) {
         const props = (tool.inputSchema.properties ?? {}) as Record<string, unknown>
         assert.equal('actor' in props, false)
@@ -183,6 +183,18 @@ describe('Official MCP SDK Streamable HTTP + Hook server integration', () => {
         arguments: { ref: 'alice:t1:1', to: ['bob'] },
       })
       assert.notEqual(fwdRes.isError, true)
+      const fwdText = (fwdRes.content as { text?: string }[])[0]?.text ?? ''
+      assert.match(fwdText, /已接受投递：\[bob\]/)
+      assert.match(fwdText, /未接受投递（不含产出者 alice）：无/)
+
+      const delRes = await dirClient.callTool({
+        name: 'theater_deliver',
+        arguments: { to: ['bob'], kind: 'world', content: 'A clock chimes.' },
+      })
+      assert.notEqual(delRes.isError, true)
+      const delText = (delRes.content as { text?: string }[])[0]?.text ?? ''
+      assert.match(delText, /已接受投递：\[bob\]/)
+      assert.match(delText, /未接受投递：\[alice\]/)
     } finally {
       await charClient?.close()
       await dirClient?.close()
@@ -442,6 +454,60 @@ describe('Official MCP SDK Streamable HTTP + Hook server integration', () => {
       assert.doesNotMatch(expressPush.json.injectSteps[0].systemMessage.systemMessage, /Fog is rolling in\./)
     } finally {
       await charClient?.close()
+      await dirClient?.close()
+      await handle.stop()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns preset character card to Director on theater_spawn without duplicating it into Character SessionStart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'theater-mcp-card-http-'))
+    const pluginsDir = path.join(tmpDir, 'plugins')
+    const agentsDir = path.join(pluginsDir, 'agents-theater-cast-fz', 'agents')
+    fs.mkdirSync(agentsDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(agentsDir, 'fz-artoria.md'),
+      '---\nname: fz-artoria\nsubagent: true\n---\n\n# 阿尔托莉雅\n作为王，这是理所当然的职责。\n',
+    )
+
+    const handle = createTheaterServer({
+      dataDir: path.join(tmpDir, 'data'),
+      port: 0,
+      castDirs: [pluginsDir],
+    })
+    const { port } = await handle.start()
+    const base = `http://127.0.0.1:${port}`
+    let dirClient: Client | undefined
+
+    try {
+      dirClient = await connectMcpClient(`${base}/mcp?role=director`)
+      await dirClient.callTool({ name: 'theater_new', arguments: { title: '王之酒宴' } })
+
+      const spawnRes = await dirClient.callTool({
+        name: 'theater_spawn',
+        arguments: { actor: 'artoria', agent: 'fz-artoria' },
+      })
+      assert.notEqual(spawnRes.isError, true)
+      const spawnText = (spawnRes.content as { text?: string }[])[0]?.text ?? ''
+      assert.match(spawnText, /已加载预置角色卡: fz-artoria/)
+      assert.match(spawnText, /作为王，这是理所当然的职责/)
+
+      // Character SessionStart must NOT receive duplicate persona when persona was omitted
+      const startHook = await postHook(`${base}/hook`, {
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-artoria',
+      })
+      assert.deepEqual(startHook.json, {})
+
+      // Director can re-read the card anytime via theater_inspect
+      const inspectRes = await dirClient.callTool({
+        name: 'theater_inspect',
+        arguments: { actor: 'artoria' },
+      })
+      const inspectText = (inspectRes.content as { text?: string }[])[0]?.text ?? ''
+      assert.match(inspectText, /预置角色卡:/)
+      assert.match(inspectText, /作为王，这是理所当然的职责/)
+    } finally {
       await dirClient?.close()
       await handle.stop()
       fs.rmSync(tmpDir, { recursive: true, force: true })

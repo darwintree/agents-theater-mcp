@@ -1,5 +1,6 @@
 import type {
   ActorRuntimeStatus,
+  CharacterToolName,
   DeliveryKind,
   RuntimeEvent,
   TheaterEvent,
@@ -36,7 +37,7 @@ export type StageItem =
       readonly ref: string
       readonly actor: string
       readonly turn: number
-      readonly outputKind: 'think' | 'speak' | 'act' | 'perceive' | 'text'
+      readonly outputKind: CharacterToolName | 'text'
       readonly target?: string
       readonly content: string
       readonly forwardedTo: readonly string[]
@@ -85,7 +86,7 @@ interface MutableOutputItem {
   readonly ref: string
   readonly actor: string
   readonly turn: number
-  readonly outputKind: 'think' | 'speak' | 'act' | 'perceive' | 'text'
+  readonly outputKind: CharacterToolName | 'text'
   readonly target?: string
   readonly content: string
   readonly forwardedTo: string[]
@@ -132,7 +133,7 @@ export function foldTheaterEvents(
         id,
         persona: '',
         conversationId: null,
-        allowedTools: ['think', 'speak', 'act', 'perceive'],
+        allowedTools: ['think', 'speak', 'act', 'perceive', 'recall'],
         nextTurn: 1,
         inbox: [],
         status: isLive ? (runtimeStatuses[id] ?? 'idle') : 'idle',
@@ -354,7 +355,7 @@ export function filterStageItemsForView(
       const isOwn = item.actor === options.povActor
       const wasForwardedToPov = item.forwardedTo.includes(options.povActor)
       if (!isOwn && !wasForwardedToPov) return false
-      if (item.outputKind === 'think' && !isOwn) return false
+      if ((item.outputKind === 'think' || item.outputKind === 'recall') && !isOwn) return false
     }
     return true
   })

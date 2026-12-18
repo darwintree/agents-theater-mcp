@@ -6,6 +6,7 @@ import {
   CHARACTER_TOOL_NAMES,
   ENDING_CHARACTER_TOOLS,
   IDENTIFIER_PATTERN,
+  NON_FORWARDABLE_CHARACTER_TOOLS,
   isCharacterToolName,
   parseDeliveryKind,
   type ActorRuntimeStatus,
@@ -123,16 +124,13 @@ export function renderForwardedEntry(entry: OutputEntry): string {
   if (entry.tool === 'act' && typeof entry.args.content === 'string') {
     return `[${entry.actor} 行动] ${entry.args.content}`
   }
-  if (entry.tool === 'perceive' && typeof entry.args.content === 'string') {
-    return `[${entry.actor} 探查] ${entry.args.content}`
-  }
   return `[${entry.actor} (${entry.tool})] ${JSON.stringify(entry.args)}`
 }
 
 export function renderDeliveredMessage(content: string, kind: DeliveryKind): string {
   switch (kind) {
     case 'warning':
-      return `[警告] ${content}`
+      return `[世界裁定/驳回] ${content}\n（请直接以角色身份调用 think / speak / act / perceive / recall 重新行动，不要跳出角色道歉或讨论规则。）`
     case 'perception':
       return `[感知/回忆] ${content}`
     case 'world':
@@ -277,6 +275,8 @@ export class TheaterEngine {
         }
         this.specs.set(event.actor, {
           id: event.actor,
+          ...(event.agent !== undefined ? { agent: event.agent } : {}),
+          ...(event.card !== undefined ? { card: event.card } : {}),
           persona: event.persona,
           allowedTools: [...event.allowedTools],
         })
@@ -308,6 +308,8 @@ export class TheaterEngine {
         const existing = this.specs.get(event.actor)
         this.specs.set(event.actor, {
           id: event.actor,
+          ...(existing?.agent !== undefined ? { agent: existing.agent } : {}),
+          ...(existing?.card !== undefined ? { card: existing.card } : {}),
           persona: existing?.persona ?? '',
           allowedTools: existing?.allowedTools ?? [...CHARACTER_TOOL_NAMES],
           conversationId: event.conversationId,
@@ -476,11 +478,17 @@ export class TheaterEngine {
    */
   queueSpawn(input: {
     readonly actor: string
+    readonly agent?: string
+    readonly card?: string
     readonly persona?: string
     readonly allowedTools?: readonly string[]
   }): PendingSpawn {
     this.expirePendingSpawnIfStale()
     const actor = validateIdentifier('actor', input.actor)
+    const agent = input.agent !== undefined && input.agent.trim() !== ''
+      ? validateIdentifier('agent', input.agent.trim())
+      : undefined
+    const card = input.card?.trim() || undefined
     const persona = input.persona?.trim() ?? ''
     if (this.pendingSpawn !== null) {
       throw new Error(
@@ -496,6 +504,8 @@ export class TheaterEngine {
       ts,
       type: 'spawn_queued',
       actor,
+      ...(agent !== undefined ? { agent } : {}),
+      ...(card !== undefined ? { card } : {}),
       persona,
       allowedTools,
     })
@@ -531,18 +541,27 @@ export class TheaterEngine {
   /** Zero-copy pass-through of a recorded Character output entry to selected recipients. */
   forward(ref: string, to: readonly string[]): {
     readonly ref: string
+    readonly actor: string
     readonly to: readonly string[]
+    readonly notDelivered: readonly string[]
     readonly rendered: string
   } {
     const entry = this.entriesByRef.get(ref)
     if (entry === undefined) {
       throw new Error(`Entry ref ${JSON.stringify(ref)} not found`)
     }
-    if (entry.kind === 'tool' && entry.tool === 'think') {
-      throw new Error(`Refusing to forward private think entry ${JSON.stringify(ref)}`)
+    if (entry.kind === 'tool' && NON_FORWARDABLE_CHARACTER_TOOLS.has(entry.tool)) {
+      if (entry.tool === 'perceive') {
+        throw new Error(
+          `Refusing to forward perceive entry ${JSON.stringify(ref)} verbatim; deliver the perception result privately to ${entry.actor} via theater_deliver(kind: "perception"), and optionally describe observable outward behavior to bystanders via theater_deliver(kind: "world")`,
+        )
+      }
+      throw new Error(`Refusing to forward private ${entry.tool} entry ${JSON.stringify(ref)}`)
     }
     const recipients = dedupeRecipients(to)
     this.assertKnownRecipients(recipients)
+    const recipientSet = new Set(recipients)
+    const notDelivered = [...this.specs.keys()].filter(id => id !== entry.actor && !recipientSet.has(id))
     const rendered = renderForwardedEntry(entry)
     this.emit({
       ts: nowIso(this.now()),
@@ -551,12 +570,13 @@ export class TheaterEngine {
       to: recipients,
       rendered,
     })
-    return { ref, to: recipients, rendered }
+    return { ref, actor: entry.actor, to: recipients, notDelivered, rendered }
   }
 
   /** Targeted world narration, perception result, or supervisory warning. */
   deliver(to: readonly string[], content: string, rawKind?: unknown): {
     readonly to: readonly string[]
+    readonly notDelivered: readonly string[]
     readonly kind: DeliveryKind
     readonly rendered: string
   } {
@@ -565,6 +585,8 @@ export class TheaterEngine {
     if (content.trim() === '') {
       throw new Error('deliver content must be non-empty')
     }
+    const recipientSet = new Set(recipients)
+    const notDelivered = [...this.specs.keys()].filter(id => !recipientSet.has(id))
     const kind = parseDeliveryKind(rawKind)
     const rendered = renderDeliveredMessage(content, kind)
     this.emit({
@@ -575,7 +597,7 @@ export class TheaterEngine {
       content,
       rendered,
     })
-    return { to: recipients, kind, rendered }
+    return { to: recipients, notDelivered, kind, rendered }
   }
 
   /**
@@ -698,10 +720,18 @@ export class TheaterEngine {
     const recent = turns.slice(-effectiveLimit)
     const sections: string[] = [
       `[角色档案: ${spec.id}]`,
+      ...(spec.agent !== undefined ? [`预置子代理: ${spec.agent}`] : []),
       `会话 ID: ${spec.conversationId ?? '(尚未认领)'}`,
       `允许工具: ${spec.allowedTools.join(', ')}`,
-      `设定:\n${spec.persona || '(内置于预置角色 Agent)'}`,
     ]
+    if (spec.card !== undefined) {
+      sections.push(`预置角色卡:\n${spec.card}`)
+      if (spec.persona !== '') {
+        sections.push(`本场补充设定:\n${spec.persona}`)
+      }
+    } else {
+      sections.push(`设定:\n${spec.persona || '(内置于预置角色 Agent)'}`)
+    }
     if (recent.length === 0) {
       sections.push('[历史记录]\n(尚未行动)')
       return sections.join('\n\n')
@@ -925,6 +955,8 @@ export class TheaterRegistry {
     theaterId: string,
     input: {
       readonly actor: string
+      readonly agent?: string
+      readonly card?: string
       readonly persona?: string
       readonly allowedTools?: readonly string[]
     },
